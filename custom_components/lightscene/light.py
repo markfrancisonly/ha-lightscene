@@ -14,7 +14,12 @@ from homeassistant.components.homeassistant.scene import (
     HomeAssistantScene,
     SceneConfig,
 )
-from homeassistant.components.light import ATTR_BRIGHTNESS, ColorMode, LightEntity
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    DOMAIN as LIGHT_DOMAIN,
+    ColorMode,
+    LightEntity,
+)
 from homeassistant.components.scene import DOMAIN as SCENE_DOMAIN
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -31,12 +36,13 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import Context, CoreState, Event, HomeAssistant, State, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.state import async_reproduce_state
 
-from .const import DATA_MANAGER
+from .const import DATA_MANAGER, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -204,10 +210,17 @@ class LightSceneManager:
         for entity_id in [e for e in self.lightscenes if e not in discovered]:
             await self._async_remove_lightscene(self.lightscenes.pop(entity_id))
 
+        registry = er.async_get(self.hass)
         new_entities = []
         for entity_id, scene_config in discovered.items():
             if (lightscene := self.lightscenes.get(entity_id)) is not None:
                 lightscene.async_update_scene(scene_config)
+                continue
+            registry_id = registry.async_get_entity_id(
+                LIGHT_DOMAIN, DOMAIN, LightScene.unique_id_for(entity_id)
+            )
+            if registry_id and registry.async_get(registry_id).disabled:
+                # Enabling it reloads the config entry, which adds it then.
                 continue
             lightscene = LightScene(
                 hass=self.hass,
@@ -216,8 +229,11 @@ class LightSceneManager:
                 scene_config=scene_config,
                 is_disabled_by_default=(entity_id in disabled),
             )
-            self.lightscenes[entity_id] = lightscene
             new_entities.append(lightscene)
+            # One that starts out disabled is only registered, so it can be
+            # enabled later; it must not take part in matching.
+            if registry_id or entity_id not in disabled:
+                self.lightscenes[entity_id] = lightscene
 
         if new_entities:
             self.async_add_entities(new_entities)
@@ -228,9 +244,15 @@ class LightSceneManager:
         # (Re)index memberships and (re)subscribe the shared state listener.
         self.coordinator.async_rebuild()
 
+    @callback
+    def async_forget(self, scene_entity_id: str) -> None:
+        """Stop matching a LightScene that was disabled while running."""
+        if self.lightscenes.pop(scene_entity_id, None) is not None:
+            self.coordinator.async_rebuild()
+
     @staticmethod
     async def _async_remove_lightscene(lightscene: "LightScene") -> None:
-        # Disabled entities were never added; removed ones are detached.
+        # Entities Home Assistant refused or already removed are detached.
         if lightscene.hass is None or lightscene.platform is None:
             return
         try:
@@ -607,7 +629,7 @@ class LightScene(LightEntity, RestoreEntity):
         self.scene_config = scene_config
 
         self._attr_should_poll = False
-        self._attr_unique_id = f"{scene_entity_id}_light_scene"
+        self._attr_unique_id = self.unique_id_for(scene_entity_id)
         self._is_on = False
 
         # Control default enabled/disabled status in the entity registry
@@ -620,6 +642,10 @@ class LightScene(LightEntity, RestoreEntity):
 
         self._compile()
         self._brightness = self._scene_brightness
+
+    @staticmethod
+    def unique_id_for(scene_entity_id: str) -> str:
+        return f"{scene_entity_id}_light_scene"
 
     @callback
     def async_update_scene(self, scene_config: SceneConfig) -> None:
@@ -783,11 +809,16 @@ class LightScene(LightEntity, RestoreEntity):
         if self.hass.state == CoreState.running:
             self.async_schedule_update_ha_state()
 
+    async def async_will_remove_from_hass(self) -> None:
+        await super().async_will_remove_from_hass()
+        if self.registry_entry is not None and self.registry_entry.disabled:
+            self.manager.async_forget(self.scene_entity_id)
+
     async def async_process_scene_activation_event(self, event: Event) -> None:
         """Optimistic fast path: the underlying scene was activated. The
         coordinator confirms (or corrects) once member states settle."""
 
-        if event is None:
+        if event is None or self.hass is None or self.entity_id is None:
             return
 
         _LOGGER.info("Scene '%s' activated.", self.scene_config.name)
