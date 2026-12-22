@@ -310,35 +310,40 @@ class SceneStateCoordinator:
                 for expanded in self._group_members(member):
                     self._member_to_scenes.setdefault(expanded, set()).add(scene_id)
 
-        # Ambiguity families: scenes with IDENTICAL member sets and proportional
-        # targets are indistinguishable under free scaling (a single shared
-        # light is the degenerate case — any level fits some scale). Within a
-        # family the brightness ORDER is the only distinguishing data: the tiers
-        # partition the level axis into EXCLUSIVE bands, each ending where the
-        # next tier begins, so exactly one tier claims any level (Kitchen 75 /
-        # Cooking 127: at 127 Cooking takes over and Kitchen reads off). The
-        # dimmest tier keeps free downscale, the brightest free upscale.
+        # Ambiguity families: scenes with IDENTICAL member sets, proportional
+        # targets and matching colors are indistinguishable under free scaling
+        # (a single shared light is the degenerate case — any level fits some
+        # scale). Among such rivals the brightness ORDER is the only
+        # distinguishing data: the tiers partition the level axis into EXCLUSIVE
+        # bands, each ending where the next tier begins, so exactly one tier
+        # claims any level (Kitchen 75 / Cooking 127: at 127 Cooking takes over
+        # and Kitchen reads off). The dimmest tier keeps free downscale, the
+        # brightest free upscale. Rivals at the same level have no order to go
+        # by, so they share a band and read alike.
         families: Dict[tuple, list] = {}
         for scene in self.manager.lightscenes.values():
             families.setdefault(self._family_key(scene), []).append(scene)
         self._scale_bands = {}
         for group in families.values():
-            if len(group) < 2:
-                continue
-            group.sort(key=lambda member: member.scene_brightness)
-            for index, scene in enumerate(group):
-                lower = 0.0 if index == 0 else scene.scene_brightness - BRIGHTNESS_TOLERANCE
-                upper = (
-                    group[index + 1].scene_brightness - BRIGHTNESS_TOLERANCE
-                    if index + 1 < len(group)
-                    else None
+            for scene in group:
+                own = scene.scene_brightness
+                levels = [
+                    rival.scene_brightness
+                    for rival in group
+                    if rival is not scene and self._same_colors(scene, rival)
+                ]
+                dimmer = any(level < own - BRIGHTNESS_TOLERANCE for level in levels)
+                brighter = [
+                    level for level in levels if level > own + BRIGHTNESS_TOLERANCE
+                ]
+                if not dimmer and not brighter:
+                    continue
+                band = (
+                    own - BRIGHTNESS_TOLERANCE if dimmer else 0.0,
+                    min(brighter) - BRIGHTNESS_TOLERANCE if brighter else None,
                 )
-                self._scale_bands[scene.scene_entity_id] = (lower, upper)
-            _LOGGER.debug(
-                "Ambiguity family %s: exclusive level bands %s",
-                [member.name for member in group],
-                {member.name: self._scale_bands[member.scene_entity_id] for member in group},
-            )
+                self._scale_bands[scene.scene_entity_id] = band
+                _LOGGER.debug("%s: exclusive level band %s", scene.name, band)
 
         # Most-specific-match-wins: a scene whose member set is a strict
         # SUBSET of another scene's matches coincidentally whenever the
@@ -401,8 +406,9 @@ class SceneStateCoordinator:
 
     @staticmethod
     def _family_key(scene: "LightScene") -> tuple:
-        """Scenes with equal keys are scale-indistinguishable: same members,
-        same non-scalable states, proportional brightness targets."""
+        """Scenes with equal keys are scale-indistinguishable unless their colors
+        differ (see _same_colors): same members, same non-scalable states,
+        proportional brightness targets."""
         parts = []
         for entity_id in sorted(scene.targets):
             target = scene.targets[entity_id]
@@ -418,6 +424,19 @@ class SceneStateCoordinator:
             else:
                 parts.append((entity_id, target["state"], None))
         return tuple(parts)
+
+    def _same_colors(self, scene: "LightScene", other: "LightScene") -> bool:
+        """Whether either scene's lights, as it sets them, would also pass for
+        the other's in color."""
+
+        def passes_for(shown: "LightScene", wanted: "LightScene") -> bool:
+            return all(
+                self._color_matches(target, shown.scene_config.states[entity_id])
+                for entity_id, target in wanted.targets.items()
+                if target["state"] == STATE_ON
+            )
+
+        return passes_for(scene, other) or passes_for(other, scene)
 
     @callback
     def _handle_started(self, _event: Event) -> None:
@@ -477,7 +496,8 @@ class SceneStateCoordinator:
 
         Returns (matched, effective_brightness). Matched means: one uniform
         scale factor maps every baseline to the current brightness (within
-        tolerance), off-members are off, colors haven't drifted, and non-light
+        tolerance, and limited to 1-255 as async_turn_on limits it), off-members
+        are off, colors haven't drifted, and non-light
         members are in their scene state. A member with no usable state yields
         None (no verdict) rather than False.
         """
@@ -520,26 +540,45 @@ class SceneStateCoordinator:
         if not scales:
             return True, None
 
-        mean_scale = sum(current / baseline for current, baseline in scales) / len(scales)
-        if mean_scale <= 0:
+        scale = self._uniform_scale(scales, 255 / scene.scene_brightness)
+        if not scale:
             return False, None
 
         # Tiered mode disambiguation: within an ambiguity family, exactly one
         # tier claims any level — this scene's band runs from its own baseline
         # to the next tier's (dimmest reaches down to 0, brightest up forever).
+        level = scale * scene.scene_brightness
         band = self._scale_bands.get(scene.scene_entity_id)
         if band is not None:
-            level = mean_scale * scene.scene_brightness
             lower, upper = band
             if level < lower or (upper is not None and level >= upper):
                 return False, None
 
-        for current, baseline in scales:
-            expected = max(1, min(255, round(baseline * mean_scale)))
-            if abs(current - expected) > BRIGHTNESS_TOLERANCE:
-                return False, None
+        return True, max(1, min(255, round(level)))
 
-        return True, max(1, min(255, round(scene.scene_brightness * mean_scale)))
+    @staticmethod
+    def _uniform_scale(scales: list, highest: float) -> float | None:
+        """The one scale factor that explains every (current, baseline) pair, or
+        None when there is none.
+
+        Each light allows a range of factors, open-ended for a light at either
+        end of its travel: at 255 it fits every factor that would push it there
+        or beyond. `highest` is the factor at the LightScene's own full
+        brightness."""
+        slack = BRIGHTNESS_TOLERANCE + 0.5  # members are set in whole steps
+        low, high = 0.0, highest
+        inside = []  # lights that still show the factor, not just a limit
+        for current, baseline in scales:
+            if current - slack > 1:
+                low = max(low, (current - slack) / baseline)
+            if current + slack < 255:
+                high = min(high, (current + slack) / baseline)
+            if 1 < current - slack and current + slack < 255:
+                inside.append(current / baseline)
+        if low > high:
+            return None
+        ratios = inside or [current / baseline for current, baseline in scales]
+        return max(low, min(high, sum(ratios) / len(ratios)))
 
     def _match_group(self, target, baseline, members, scales, depth: int = 0):
         """Match every member of a group target individually.
