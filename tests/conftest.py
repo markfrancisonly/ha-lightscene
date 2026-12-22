@@ -32,7 +32,9 @@ class Lamp(LightEntity):
         self._attr_is_on = False
         self._attr_color_mode = ColorMode.COLOR_TEMP if color else ColorMode.BRIGHTNESS
         self._attr_supported_color_modes = (
-            {ColorMode.COLOR_TEMP, ColorMode.HS} if color else {ColorMode.BRIGHTNESS}
+            {ColorMode.COLOR_TEMP, ColorMode.HS, ColorMode.WHITE}
+            if color
+            else {ColorMode.BRIGHTNESS}
         )
 
     async def async_turn_on(self, **kwargs):
@@ -45,6 +47,9 @@ class Lamp(LightEntity):
         if "hs_color" in kwargs:
             self._attr_color_mode = ColorMode.HS
             self._attr_hs_color = kwargs["hs_color"]
+        if "white" in kwargs:
+            self._attr_color_mode = ColorMode.WHITE
+            self._attr_brightness = kwargs["white"]
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs):

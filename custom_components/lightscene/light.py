@@ -61,6 +61,7 @@ BRIGHTNESS_TOLERANCE = 5  # per member, on the 0-255 scale
 # Colors are compared as points on the hue/saturation wheel (white in the middle,
 # full color at 100), whichever way a scene or a light states them.
 COLOR_TOLERANCE = 40  # 2200 K to 3000 K is 25, red to orange 52, red to green 173
+WHITE_CHANNELS_KELVIN = (2000, 6500)  # warm and cold white of an RGBWW light
 SAME_COLOR = 10  # two scenes this close in color are told apart by brightness
 
 # What sets a light's color; left out when only the brightness is to change.
@@ -117,6 +118,13 @@ def _color_point(attributes: Mapping[str, Any]) -> tuple[float, float] | None:
             hue, saturation = color_util.color_RGB_to_hs(*rgb)
         elif (xy := attributes.get("xy_color")) is not None:
             hue, saturation = color_util.color_xy_to_hs(*xy)
+        elif (rgbw := attributes.get("rgbw_color")) is not None:
+            hue, saturation = color_util.color_RGB_to_hs(*color_util.color_rgbw_to_rgb(*rgbw))
+        elif (rgbww := attributes.get("rgbww_color")) is not None:
+            rgb = color_util.color_rgbww_to_rgb(*rgbww, *WHITE_CHANNELS_KELVIN)
+            hue, saturation = color_util.color_RGB_to_hs(*rgb)
+        elif attributes.get("color_mode") == ColorMode.WHITE:
+            hue, saturation = 0, 0  # its white channel; no color is reported with it
         else:
             return None
     except (TypeError, ValueError):
@@ -722,6 +730,8 @@ class LightScene(LightEntity, RestoreEntity):
         if self.hass is None or self.entity_id is None:
             return
 
+        # Seen as it is now: colors sent before have arrived or no longer matter.
+        self._colors_pending = False
         if matched:
             if not self._is_on and not self._auto_on_eligible:
                 return

@@ -52,6 +52,28 @@ async def test_a_color_may_be_tuned_but_not_replaced(house, scene, tuned, stays)
     assert home.on("kitchen") is stays
 
 
+@pytest.mark.parametrize(
+    "red",
+    [RED, {"rgbw_color": (255, 0, 0, 0)}, {"rgbww_color": (255, 0, 0, 0, 0)}],
+    ids=lambda color: next(iter(color)),
+)
+async def test_a_light_switched_to_its_white_or_green_is_not_the_red_scene(house, red):
+    home = await house({"kitchen": {"lamp": bright(100, red)}})
+    for other in ({"white": 100}, GREEN):
+        await home.call("light", "turn_on", "light.lamp", brightness=100, **RED)
+        assert home.on("kitchen")
+        await home.call("light", "turn_on", "light.lamp", **other)
+        assert not home.on("kitchen"), other
+
+
+async def test_a_scene_saved_with_a_light_in_its_white_mode(house):
+    home = await house({"kitchen": {"lamp": {"brightness": 100, "color_mode": "white"}}})
+    await home.call("light", "turn_on", "light.lamp", white=100)
+    assert home.on("kitchen")
+    await home.call("light", "turn_on", "light.lamp", **GREEN)
+    assert not home.on("kitchen")
+
+
 async def test_the_scene_closest_in_color_shows_at_any_level(house):
     home = await house(
         {
@@ -122,3 +144,21 @@ async def test_dragging_from_off_sets_the_color(hass, house):
     await asyncio.gather(*steps)
     await home.settle()
     assert (home.color("lamp"), home.level("lamp")) == (2200, 90)
+
+
+async def test_turned_off_while_turning_on_the_slider_still_keeps_a_tuned_color(hass, house):
+    home = await house({"kitchen": {"lamp": bright(100, WARM)}})
+    home.lamps["lamp"].delay = 0.05
+    turning_on = hass.async_create_task(
+        hass.services.async_call(
+            "light", "turn_on", {"entity_id": "light.kitchen"}, blocking=True
+        )
+    )
+    await asyncio.sleep(0.01)
+    await home.call("light", "turn_off", "light.kitchen")
+    await turning_on
+    home.lamps["lamp"].delay = 0
+    await home.call("light", "turn_on", "light.lamp", brightness=100, color_temp_kelvin=3000)
+    assert home.on("kitchen")
+    await home.call("light", "turn_on", "light.kitchen", brightness=60)
+    assert (home.color("lamp"), home.level("lamp")) == (3000, 60)
