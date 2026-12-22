@@ -44,21 +44,52 @@ async def test_levels_on_one_lamp_are_exclusive(house):
         assert [n for n in ("kitchen", "cooking") if home.on(n)] == [expected], level
 
 
-async def test_colors_tell_scenes_apart_at_any_level(house):
+async def test_scenes_at_about_the_same_level_do_not_turn_each_other_off(house):
+    home = await house({"low": {"lamp": 75}, "one": {"lamp": 127}, "two": {"lamp": 130}})
+    for name, level in (("two", 123), ("one", 130), ("two", 255)):
+        await home.call("light", "turn_on", f"light.{name}", brightness=level)
+        assert home.showing() == ["one", "two"], level
+    await home.call("light", "turn_on", "light.lamp", brightness=75)
+    assert home.showing() == ["low"]
+
+
+@pytest.mark.parametrize(
+    ("scene", "lamps"),
+    [
+        ((224, 33), (170, 31)),  # the slider gives 175/25 or 176/26 around there
+        ((100, 100), (100, 111)),
+        ((255, 1, 1, 1, 1, 1, 1, 1), (1,) * 8),  # the lowest position leaves the first at 7
+    ],
+)
+async def test_what_no_slider_position_gives_is_not_the_scene(house, scene, lamps):
+    home = await house({"evening": {f"lamp_{i}": level for i, level in enumerate(scene)}})
+    for i, level in enumerate(lamps):
+        await home.call("light", "turn_on", f"light.lamp_{i}", brightness=level)
+    assert not home.on("evening")
+
+
+async def test_the_level_is_the_position_that_gives_what_the_lamps_show(house):
+    home = await house({"evening": {"main": 255, "left": 1, "right": 1}})
+    await home.call("light", "turn_on", "light.evening", brightness=255)
+    assert home.level("evening") == 255
+
+
+async def test_a_group_counts_as_the_lamps_in_it(hass, house):
+    """Whenever it comes up, when its lamps change, and if some have no color."""
     home = await house(
         {
-            "warm": {"lamp": {"brightness": 100, "color_temp_kelvin": 2200}},
-            "cool": {"lamp": {"brightness": 255, "color_temp_kelvin": 5000}},
+            "bath": {"bath_lamp": 64},
+            "upstairs": {"group": {"brightness": 200, "color_temp_kelvin": 2700}},
+            "hall": {"hall_lamp": 90},
         }
     )
-    for name, level in (("cool", 255), ("cool", 100), ("warm", 100), ("warm", 255)):
-        await home.call("light", "turn_on", f"light.{name}", brightness=level)
-        assert [n for n in ("warm", "cool") if home.on(n)] == [name], level
-
-
-async def test_scenes_at_the_same_level_do_not_turn_each_other_off(house):
-    home = await house({"one": {"lamp": 100}, "two": {"lamp": 100}, "high": {"lamp": 200}})
-    await home.call("scene", "turn_on", "scene.one")
-    assert (home.on("one"), home.on("two"), home.on("high")) == (True, True, False)
-    await home.call("light", "turn_on", "light.lamp", brightness=200)
-    assert (home.on("one"), home.on("two"), home.on("high")) == (False, False, True)
+    home.group("group", "bath_lamp", "bed_lamp")
+    await home.settle()
+    for lamp in ("bath_lamp", "bed_lamp", "hall_lamp"):
+        await home.call("light", "turn_on", f"light.{lamp}", brightness=200)
+    assert home.showing() == ["hall", "upstairs"]
+    home.group("group", "bath_lamp", "hall_lamp")
+    await home.settle()
+    assert home.showing() == ["upstairs"]
+    await home.call("light", "turn_on", "light.hall_lamp", brightness=20)
+    assert home.showing() == ["bath", "hall"]

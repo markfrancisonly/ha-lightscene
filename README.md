@@ -55,6 +55,20 @@ The component scales brightness based on the baseline brightness of the scene. F
 
 - A light with brightness 255 in the scene will scale proportionally to match the specified brightness.
 
+### When a scene shows as on
+
+A *LightScene* is on when its lights look the way its slider would set them, at any position:
+
+- **Brightness**: turning the scene up or down keeps it on. Changing one light by itself turns it off.
+- **Color**: a light can be tuned to a similar color. A clearly different one, such as green instead of red, is no longer the scene. It doesn't matter whether the color was saved as a temperature, hue, RGB or XY.
+
+When the lights fit several scenes, one shows:
+
+- A larger scene wins over one that uses only some of its lights. Lights in a group count one by one.
+- On the same lights, the closest color wins. If the colors are the same, brightness decides: with scenes at 75 and 127, the second takes over at 127.
+
+Moving the slider of a scene that is on changes only the brightness. Turning the scene on again sets everything, colors included.
+
 ## Events
 
 -  **Scene reload**: Automatically updates all `LightScene` entities when scenes are reloaded.

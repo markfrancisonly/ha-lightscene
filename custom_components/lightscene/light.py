@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Mapping
 from functools import partial
-from typing import Any, Dict, cast
+from typing import Any, Dict, NamedTuple, cast
 
 from homeassistant.components.homeassistant.scene import (
     DATA_PLATFORM as HOMEASSISTANT_SCENE_DATA_PLATFORM,
@@ -41,6 +42,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.state import async_reproduce_state
+from homeassistant.util import color as color_util
 
 from .const import DATA_MANAGER, DOMAIN
 
@@ -49,18 +51,29 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_BRIGHTNESS = 255
 REPRODUCE_TIMEOUT_SECONDS = 60
 
-# State matching: a LightScene is ON when its members' CURRENT states match the
-# scene at ANY uniform brightness scale (see SceneStateCoordinator). Evaluation
-# is debounced so fades/reproduces settle before on-ness is decided; tolerances
-# absorb device quantization (e.g. Z-Wave's 0-99 dimmer scale).
+# A LightScene is ON when its members look the way the scene would set them at
+# some position of its slider (see SceneStateCoordinator). Evaluation is debounced
+# so fades/reproduces settle first; the brightness tolerance absorbs device
+# quantization (e.g. Z-Wave's 0-99 dimmer scale).
 SETTLE_SECONDS = 1.0
-BRIGHTNESS_TOLERANCE = 5          # per member, on the 0-255 scale
-COLOR_TEMP_KELVIN_TOLERANCE = 150 # more drift than this is a different scene
-COLOR_TEMP_MIREDS_TOLERANCE = 10
-HS_HUE_TOLERANCE = 10.0
-HS_SAT_TOLERANCE = 10.0
-RGB_TOLERANCE = 30                # euclidean distance
-XY_TOLERANCE = 0.05
+BRIGHTNESS_TOLERANCE = 5  # per member, on the 0-255 scale
+
+# Colors are compared as points on the hue/saturation wheel (white in the middle,
+# full color at 100), whichever way a scene or a light states them.
+COLOR_TOLERANCE = 40  # 2200 K to 3000 K is 25, red to orange 52, red to green 173
+SAME_COLOR = 10  # two scenes this close in color are told apart by brightness
+
+# What sets a light's color; left out when only the brightness is to change.
+COLOR_ATTRIBUTES = {
+    "color_mode",
+    "color_temp",
+    "color_temp_kelvin",
+    "hs_color",
+    "rgb_color",
+    "rgbw_color",
+    "rgbww_color",
+    "xy_color",
+}
 
 # Option key used to control which scenes are disabled by default (all others enabled)
 CONF_DISABLED_SCENES = "disabled_scenes"
@@ -80,6 +93,36 @@ async def async_setup_entry(
     config_entry.async_on_unload(manager.async_release)
 
     await manager.async_load_lightscenes(reload=False)
+
+
+class Match(NamedTuple):
+    """How a scene compares with what its members show now."""
+
+    matched: bool | None  # None: a member has no usable state, so no verdict
+    level: int | None = None  # the slider position they are at
+    color_gap: float | None = None  # how far off in color; None: no colors in the scene
+
+
+def _color_point(attributes: Mapping[str, Any]) -> tuple[float, float] | None:
+    """The color in a light's attributes, in whichever form it is given."""
+    kelvin = attributes.get("color_temp_kelvin")
+    if kelvin is None and (mireds := attributes.get("color_temp")):
+        kelvin = color_util.color_temperature_mired_to_kelvin(mireds)
+    try:
+        if kelvin:
+            hue, saturation = color_util.color_temperature_to_hs(kelvin)
+        elif (hs := attributes.get("hs_color")) is not None:
+            hue, saturation = hs
+        elif (rgb := attributes.get("rgb_color")) is not None:
+            hue, saturation = color_util.color_RGB_to_hs(*rgb)
+        elif (xy := attributes.get("xy_color")) is not None:
+            hue, saturation = color_util.color_xy_to_hs(*xy)
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    angle = math.radians(hue)
+    return saturation * math.cos(angle), saturation * math.sin(angle)
 
 
 class LightSceneManager:
@@ -229,11 +272,8 @@ class LightSceneManager:
                 scene_config=scene_config,
                 is_disabled_by_default=(entity_id in disabled),
             )
+            self.lightscenes[entity_id] = lightscene
             new_entities.append(lightscene)
-            # One that starts out disabled is only registered, so it can be
-            # enabled later; it must not take part in matching.
-            if registry_id or entity_id not in disabled:
-                self.lightscenes[entity_id] = lightscene
 
         if new_entities:
             self.async_add_entities(new_entities)
@@ -246,7 +286,7 @@ class LightSceneManager:
 
     @callback
     def async_forget(self, scene_entity_id: str) -> None:
-        """Stop matching a LightScene that was disabled while running."""
+        """Stop matching a LightScene that Home Assistant does not show."""
         if self.lightscenes.pop(scene_entity_id, None) is not None:
             self.coordinator.async_rebuild()
 
@@ -281,6 +321,12 @@ class SceneStateCoordinator:
     dimming, another automation, restart restore) reads as on — ground truth
     instead of activation bookkeeping.
 
+    A scene matches when some position of its slider would put its members where
+    they are now, in about the scene's colors. When several match:
+    - a larger scene wins over one made of some of its members;
+    - on the same members, the closest color wins, and between scenes of the
+      same color the brightest one whose own level has been reached.
+
     One state subscription covers the union of all scene members (HA core routes
     it keyed by entity_id, so dispatch stays O(1)); a reverse index maps each
     change to the affected scenes; evaluation is debounced per scene so light
@@ -291,8 +337,8 @@ class SceneStateCoordinator:
         self.hass = hass
         self.manager = manager
         self._member_to_scenes: Dict[str, set] = {}
-        self._scale_bands: Dict[str, tuple] = {}
         self._strict_supersets: Dict[str, list] = {}
+        self._same_members: Dict[str, list] = {}
         self._unsub_states = None
         self._unsub_started = None
         self._timers: Dict[str, Any] = {}
@@ -301,49 +347,19 @@ class SceneStateCoordinator:
         """(Re)index members and (re)subscribe after discovery or scene reload."""
         self._unsubscribe_states()
         self._member_to_scenes = {}
+        # What each scene sets, with a group light replaced by the lights in it
+        member_sets: Dict[str, set] = {}
         for scene_id, scene in self.manager.lightscenes.items():
+            member_sets[scene_id] = set()
             for member in scene.scene_config.states:
-                self._member_to_scenes.setdefault(member, set()).add(scene_id)
                 # Group lights hide member changes behind an aggregate that may
                 # not move (e.g. offsetting changes); index the members too so
                 # their individual changes re-evaluate the scene.
-                for expanded in self._group_members(member):
-                    self._member_to_scenes.setdefault(expanded, set()).add(scene_id)
-
-        # Ambiguity families: scenes with IDENTICAL member sets, proportional
-        # targets and matching colors are indistinguishable under free scaling
-        # (a single shared light is the degenerate case — any level fits some
-        # scale). Among such rivals the brightness ORDER is the only
-        # distinguishing data: the tiers partition the level axis into EXCLUSIVE
-        # bands, each ending where the next tier begins, so exactly one tier
-        # claims any level (Kitchen 75 / Cooking 127: at 127 Cooking takes over
-        # and Kitchen reads off). The dimmest tier keeps free downscale, the
-        # brightest free upscale. Rivals at the same level have no order to go
-        # by, so they share a band and read alike.
-        families: Dict[tuple, list] = {}
-        for scene in self.manager.lightscenes.values():
-            families.setdefault(self._family_key(scene), []).append(scene)
-        self._scale_bands = {}
-        for group in families.values():
-            for scene in group:
-                own = scene.scene_brightness
-                levels = [
-                    rival.scene_brightness
-                    for rival in group
-                    if rival is not scene and self._same_colors(scene, rival)
-                ]
-                dimmer = any(level < own - BRIGHTNESS_TOLERANCE for level in levels)
-                brighter = [
-                    level for level in levels if level > own + BRIGHTNESS_TOLERANCE
-                ]
-                if not dimmer and not brighter:
-                    continue
-                band = (
-                    own - BRIGHTNESS_TOLERANCE if dimmer else 0.0,
-                    min(brighter) - BRIGHTNESS_TOLERANCE if brighter else None,
-                )
-                self._scale_bands[scene.scene_entity_id] = band
-                _LOGGER.debug("%s: exclusive level band %s", scene.name, band)
+                expanded = self._group_members(member)
+                for entity_id in (member, *expanded):
+                    self._member_to_scenes.setdefault(entity_id, set()).add(scene_id)
+                    if not self._group_members(entity_id):
+                        member_sets[scene_id].add(entity_id)
 
         # Most-specific-match-wins: a scene whose member set is a strict
         # SUBSET of another scene's matches coincidentally whenever the
@@ -354,15 +370,19 @@ class SceneStateCoordinator:
         # on). At evaluation a matching scene is suppressed while any
         # strict-superset scene also matches; once the superset stops
         # matching, the subset's own match stands on its own.
-        member_sets = {
-            scene_id: set(scene.scene_config.states)
-            for scene_id, scene in self.manager.lightscenes.items()
-        }
         self._strict_supersets = {
             scene_id: [
                 other_id
                 for other_id, other_members in member_sets.items()
                 if other_id != scene_id and members < other_members
+            ]
+            for scene_id, members in member_sets.items()
+        }
+        self._same_members = {
+            scene_id: [
+                other_id
+                for other_id, other_members in member_sets.items()
+                if members == other_members
             ]
             for scene_id, members in member_sets.items()
         }
@@ -404,40 +424,6 @@ class SceneStateCoordinator:
                 expanded.extend(self._group_members(member, depth + 1))
         return expanded
 
-    @staticmethod
-    def _family_key(scene: "LightScene") -> tuple:
-        """Scenes with equal keys are scale-indistinguishable unless their colors
-        differ (see _same_colors): same members, same non-scalable states,
-        proportional brightness targets."""
-        parts = []
-        for entity_id in sorted(scene.targets):
-            target = scene.targets[entity_id]
-            brightness = target.get("brightness")
-            if (
-                target["state"] == STATE_ON
-                and isinstance(brightness, (int, float))
-                and brightness > 0
-            ):
-                # Normalize against the scene's own baseline: proportional
-                # scenes collapse to the same ratios.
-                parts.append((entity_id, "on", round(brightness / scene.scene_brightness, 2)))
-            else:
-                parts.append((entity_id, target["state"], None))
-        return tuple(parts)
-
-    def _same_colors(self, scene: "LightScene", other: "LightScene") -> bool:
-        """Whether either scene's lights, as it sets them, would also pass for
-        the other's in color."""
-
-        def passes_for(shown: "LightScene", wanted: "LightScene") -> bool:
-            return all(
-                self._color_matches(target, shown.scene_config.states[entity_id])
-                for entity_id, target in wanted.targets.items()
-                if target["state"] == STATE_ON
-            )
-
-        return passes_for(scene, other) or passes_for(other, scene)
-
     @callback
     def _handle_started(self, _event: Event) -> None:
         self._unsub_started = None
@@ -450,6 +436,11 @@ class SceneStateCoordinator:
     @callback
     def _handle_member_event(self, event: Event) -> None:
         entity_id = event.data.get(ATTR_ENTITY_ID)
+        old, new = event.data["old_state"], event.data["new_state"]
+        if new is not None and (group := new.attributes.get(ATTR_ENTITY_ID)):
+            if old is None or old.attributes.get(ATTR_ENTITY_ID) != group:
+                # A group light came up, or has other lights in it now.
+                self.async_rebuild()
         for scene_id in self._member_to_scenes.get(entity_id, ()):
             self.async_schedule(scene_id)
 
@@ -475,163 +466,109 @@ class SceneStateCoordinator:
             # Our own service calls are mid-flight; look again once they settle.
             self.async_schedule(scene_id)
             return
-        matched, brightness = self._match(scene)
-        if matched is None:
+        match = self._match(scene)
+        if match.matched is None:
             # A member is unavailable/unknown (e.g. still restoring after boot):
             # no verdict — keep the current (possibly restored) state. The member
             # reporting in re-triggers evaluation through the subscription.
             return
-        if matched:
-            # Most-specific-match-wins (see async_rebuild): suppressed while
-            # any strict-superset scene also matches.
-            for other_id in self._strict_supersets.get(scene_id, ()):
-                other = self.manager.lightscenes.get(other_id)
-                if other is not None and self._match(other)[0]:
-                    matched, brightness = False, None
-                    break
-        scene.apply_match(matched, brightness)
+        matched = match.matched and self._prevails(scene_id)
+        scene.apply_match(matched, match.level if matched else None)
 
-    def _match(self, scene: "LightScene"):
-        """Scale-aware match of current member states against the scene.
+    def _prevails(self, scene_id: str) -> bool:
+        """Whether a matching scene is the one to show among those that match."""
+        scenes = self.manager.lightscenes
 
-        Returns (matched, effective_brightness). Matched means: one uniform
-        scale factor maps every baseline to the current brightness (within
-        tolerance, and limited to 1-255 as async_turn_on limits it), off-members
-        are off, colors haven't drifted, and non-light
-        members are in their scene state. A member with no usable state yields
-        None (no verdict) rather than False.
-        """
-        scales = []  # (current, baseline) for scalable on-lights
+        def matching(scene_ids) -> Dict[str, Match]:
+            found = {i: self._match(scenes[i]) for i in scene_ids if i in scenes}
+            return {i: match for i, match in found.items() if match.matched}
+
+        if matching(self._strict_supersets.get(scene_id, ())):
+            return False
+        matches = matching(self._same_members.get(scene_id, (scene_id,)))
+
+        # The closest color. Scenes without colors take the light in any color.
+        gaps = [m.color_gap for m in matches.values() if m.color_gap is not None]
+        limit = min(gaps, default=0.0) + SAME_COLOR
+        matches = {i: m for i, m in matches.items() if (m.color_gap or 0.0) <= limit}
+        if scene_id not in matches:
+            return False
+
+        # The brightest whose own level is reached, or the dimmest below them all
+        # (Kitchen 75 / Cooking 127: Cooking takes over at 127).
+        levels = {i: scenes[i].scene_brightness for i in matches}
+        reached = [
+            levels[i]
+            for i, match in matches.items()
+            if match.level is None or levels[i] <= match.level + BRIGHTNESS_TOLERANCE
+        ]
+        shown = max(reached, default=min(levels.values()))
+        return abs(levels[scene_id] - shown) <= BRIGHTNESS_TOLERANCE
+
+    def _match(self, scene: "LightScene") -> Match:
+        """Compare the members' current states with the scene."""
+        lamps: set = set()  # (current, baseline) brightness of each light
+        gaps: list = []  # how far each light with a scene color is from it
         for entity_id, target in scene.targets.items():
-            state = self.hass.states.get(entity_id)
-            if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                return None, None
+            verdict = self._match_member(entity_id, target, lamps, gaps)
+            if verdict is not True:
+                return Match(verdict)
 
-            if target["state"] != STATE_ON:
-                if state.state != target["state"]:
-                    return False, None
-                continue
-
-            if state.state != STATE_ON:
-                return False, None
-            if not entity_id.startswith("light."):
-                continue
-
-            baseline = target.get("brightness") or 0
-
-            # A group light reads ON when ANY member is on, and its brightness
-            # is the mean of the ON members — one lamp could impersonate
-            # "everything at max". The scene's group target means EVERY member
-            # at that level, so match the members individually (a uniform
-            # scale across them still counts, like any other member).
-            group_members = state.attributes.get(ATTR_ENTITY_ID)
-            if isinstance(group_members, (list, tuple)) and group_members:
-                verdict = self._match_group(target, baseline, group_members, scales)
-                if verdict is not True:
-                    return verdict, None
-                continue
-
-            if not self._color_matches(target, state):
-                return False, None
-            current = state.attributes.get(ATTR_BRIGHTNESS)
-            if baseline > 0 and isinstance(current, (int, float)):
-                scales.append((int(current), baseline))
-
-        if not scales:
-            return True, None
-
-        scale = self._uniform_scale(scales, 255 / scene.scene_brightness)
-        if not scale:
-            return False, None
-
-        # Tiered mode disambiguation: within an ambiguity family, exactly one
-        # tier claims any level — this scene's band runs from its own baseline
-        # to the next tier's (dimmest reaches down to 0, brightest up forever).
-        level = scale * scene.scene_brightness
-        band = self._scale_bands.get(scene.scene_entity_id)
-        if band is not None:
-            lower, upper = band
-            if level < lower or (upper is not None and level >= upper):
-                return False, None
-
-        return True, max(1, min(255, round(level)))
+        gap = max(gaps, default=None)
+        if not lamps:
+            return Match(True, None, gap)
+        level = self._slider_position(scene, lamps)
+        return Match(level is not None, level, gap)
 
     @staticmethod
-    def _uniform_scale(scales: list, highest: float) -> float | None:
-        """The one scale factor that explains every (current, baseline) pair, or
-        None when there is none.
+    def _slider_position(scene: "LightScene", lamps: set) -> int | None:
+        """The position that would put the lights where they are, or None. Where
+        several would, the closest fit, then the one nearest to where it is."""
+        fits = []
+        for level in range(1, 256):
+            off_by = [
+                abs(current - scene.scaled_brightness(baseline, level))
+                for current, baseline in lamps
+            ]
+            if max(off_by) <= BRIGHTNESS_TOLERANCE:
+                fits.append((sum(off_by), abs(level - scene.brightness), level))
+        return min(fits)[-1] if fits else None
 
-        Each light allows a range of factors, open-ended for a light at either
-        end of its travel: at 255 it fits every factor that would push it there
-        or beyond. `highest` is the factor at the LightScene's own full
-        brightness."""
-        slack = BRIGHTNESS_TOLERANCE + 0.5  # members are set in whole steps
-        low, high = 0.0, highest
-        inside = []  # lights that still show the factor, not just a limit
-        for current, baseline in scales:
-            if current - slack > 1:
-                low = max(low, (current - slack) / baseline)
-            if current + slack < 255:
-                high = min(high, (current + slack) / baseline)
-            if 1 < current - slack and current + slack < 255:
-                inside.append(current / baseline)
-        if low > high:
+    def _match_member(
+        self, entity_id: str, target, lamps: set, gaps: list, depth: int = 0
+    ) -> bool | None:
+        """Compare one member; None when it has no usable state.
+
+        A group light reads ON when ANY member is on, with the mean brightness
+        of those, so the lights in it are compared one by one: the scene sets
+        every one of them to the group's target."""
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return None
-        ratios = inside or [current / baseline for current, baseline in scales]
-        return max(low, min(high, sum(ratios) / len(ratios)))
-
-    def _match_group(self, target, baseline, members, scales, depth: int = 0):
-        """Match every member of a group target individually.
-
-        Tri-state like _match: True (all members fit), False (a member is off
-        or drifted), None (a member has no usable state -> no verdict)."""
-        if depth >= 2:
+        if state.state != target["state"]:
+            return False
+        if target["state"] != STATE_ON or not entity_id.startswith("light."):
             return True
-        for member_id in members:
-            if not isinstance(member_id, str):
-                continue
-            state = self.hass.states.get(member_id)
-            if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                return None
-            if state.state != STATE_ON:
-                return False
-            nested = state.attributes.get(ATTR_ENTITY_ID)
-            if isinstance(nested, (list, tuple)) and nested:
-                verdict = self._match_group(target, baseline, nested, scales, depth + 1)
+
+        group = state.attributes.get(ATTR_ENTITY_ID)
+        if isinstance(group, (list, tuple)) and group:
+            if depth >= 2:
+                return True
+            for member_id in group:
+                verdict = self._match_member(member_id, target, lamps, gaps, depth + 1)
                 if verdict is not True:
                     return verdict
-                continue
-            if not self._color_matches(target, state):
-                return False
-            current = state.attributes.get(ATTR_BRIGHTNESS)
-            if baseline > 0 and isinstance(current, (int, float)):
-                scales.append((int(current), baseline))
-        return True
-
-    @staticmethod
-    def _color_matches(target, state: State) -> bool:
-        """Colors are a match-breaker, not scaled: drifted color != same scene."""
-        color = target.get("color")
-        if not color:
             return True
-        kind, want = color
-        have = state.attributes.get(kind)
-        if have is None:
-            return False
-        try:
-            if kind == "color_temp_kelvin":
-                return abs(have - want) <= COLOR_TEMP_KELVIN_TOLERANCE
-            if kind == "color_temp":
-                return abs(have - want) <= COLOR_TEMP_MIREDS_TOLERANCE
-            if kind == "hs_color":
-                hue_delta = abs(((have[0] - want[0]) + 180) % 360 - 180)
-                return hue_delta <= HS_HUE_TOLERANCE and abs(have[1] - want[1]) <= HS_SAT_TOLERANCE
-            if kind == "rgb_color":
-                return sum((h - w) ** 2 for h, w in zip(have, want)) ** 0.5 <= RGB_TOLERANCE
-            if kind == "xy_color":
-                return all(abs(h - w) <= XY_TOLERANCE for h, w in zip(have, want))
-        except (TypeError, IndexError):
-            return False
+
+        want, have = target.get("color"), _color_point(state.attributes)
+        if want is not None and have is not None:  # not every light has color
+            gap = math.dist(want, have)
+            if gap > COLOR_TOLERANCE:
+                return False
+            gaps.append(gap)
+        current = state.attributes.get(ATTR_BRIGHTNESS)
+        if target["brightness"] > 0 and isinstance(current, (int, float)):
+            lamps.add((int(current), target["brightness"]))
         return True
 
     def async_shutdown(self) -> None:
@@ -678,6 +615,7 @@ class LightScene(LightEntity, RestoreEntity):
         self._busy_reproducing_states.set()
         self._reproduce_task: asyncio.Task | None = None
         self._cancelled_reproduce = False
+        self._colors_pending = False  # colors were sent and have not arrived yet
 
         self._compile()
         self._brightness = self._scene_brightness
@@ -715,16 +653,7 @@ class LightScene(LightEntity, RestoreEntity):
                 if state.state == STATE_ON and brightness > 0:
                     scene_brightness_values.append(brightness)
 
-                # Capture the scene's color (first color representation found);
-                # matching treats color drift as "not this scene".
-                for kind in ("color_temp_kelvin", "color_temp", "hs_color", "rgb_color", "xy_color"):
-                    value = state.attributes.get(kind)
-                    if value is not None:
-                        target["color"] = (
-                            kind,
-                            tuple(value) if isinstance(value, (list, tuple)) else value,
-                        )
-                        break
+                target["color"] = _color_point(state.attributes)
             self._targets[entity_id] = target
 
         # All-off scenes only ever turn on via explicit activation — otherwise
@@ -775,6 +704,10 @@ class LightScene(LightEntity, RestoreEntity):
     def scene_brightness(self) -> int:
         """Baseline brightness the scale factor is expressed against."""
         return self._scene_brightness
+
+    def scaled_brightness(self, baseline: int, level: int) -> int:
+        """What a light with this brightness in the scene is set to at `level`."""
+        return max(1, min(255, int(baseline * (level / self._scene_brightness))))
 
     @property
     def is_reproducing(self) -> bool:
@@ -848,6 +781,12 @@ class LightScene(LightEntity, RestoreEntity):
         if self.hass.state == CoreState.running:
             self.async_schedule_update_ha_state()
 
+    @callback
+    def add_to_platform_abort(self) -> None:
+        """Home Assistant did not add it: it starts out disabled."""
+        super().add_to_platform_abort()
+        self.manager.async_forget(self.scene_entity_id)
+
     async def async_will_remove_from_hass(self) -> None:
         await super().async_will_remove_from_hass()
         if self.registry_entry is not None and self.registry_entry.disabled:
@@ -873,6 +812,9 @@ class LightScene(LightEntity, RestoreEntity):
     async def async_turn_on(self, **kwargs):
         """
         Turn on or adjust brightness of the LightScene.
+
+        Turning it on sets the whole scene. Moving the slider of a scene that is
+        on changes only the brightness: a color tuned since stays.
         """
         await self._cancel_in_flight()
         await self._busy_reproducing_states.wait()
@@ -882,31 +824,32 @@ class LightScene(LightEntity, RestoreEntity):
             self.async_set_context(reproduce_context)
 
             target_brightness = kwargs.get(ATTR_BRIGHTNESS)
+            only_brightness = (
+                self._is_on
+                and target_brightness is not None
+                # Dragged from off, this call may have replaced the one with the colors.
+                and not self._colors_pending
+            )
 
             if target_brightness is None:
                 target_brightness = self._scene_brightness
 
             if self._has_brightness_control:
 
-                # Compute scale factor to map baseline brightness to target brightness
-                scale_factor = target_brightness / self._scene_brightness
                 self._brightness = target_brightness
-
-                _LOGGER.info(
-                    "%s turned on with target_brightness=%d, scale_factor=%.4f",
-                    self.name,
-                    target_brightness,
-                    scale_factor,
-                )
+                _LOGGER.info("%s turned on at brightness %d", self.name, target_brightness)
 
             else:
                 _LOGGER.info("%s turned on", self.name)
-                scale_factor = None
 
             states_to_reproduce = []
 
             for entity_id, config_state in self.scene_config.states.items():
-                attrs = dict(config_state.attributes)
+                attrs = {
+                    name: value
+                    for name, value in config_state.attributes.items()
+                    if not (only_brightness and name in COLOR_ATTRIBUTES)
+                }
 
                 if self._has_brightness_control and entity_id.startswith("light."):
 
@@ -915,11 +858,9 @@ class LightScene(LightEntity, RestoreEntity):
                     # When light is on and has a known initial brightness in scene
                     if initial_brightness > 0:
 
-                        # Apply scale factor
-                        scaled_brightness = int(initial_brightness * scale_factor)
-
-                        # Ensure brightness stays within [1, 255] for on lights
-                        scaled_brightness = max(1, min(255, scaled_brightness))
+                        scaled_brightness = self.scaled_brightness(
+                            initial_brightness, target_brightness
+                        )
                         attrs[ATTR_BRIGHTNESS] = scaled_brightness
 
                         _LOGGER.debug(
@@ -936,7 +877,9 @@ class LightScene(LightEntity, RestoreEntity):
             self._is_on = True
             self.async_write_ha_state()
 
+            self._colors_pending = not only_brightness
             await self._start_reproduce(states_to_reproduce, "states", reproduce_context)
+            self._colors_pending = False
         except asyncio.CancelledError:
             if self._cancelled_reproduce:
                 _LOGGER.debug("Reproduce task cancelled for %s", self.name)

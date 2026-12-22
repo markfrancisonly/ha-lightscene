@@ -1,5 +1,7 @@
 """Disabled LightScenes: who may disable them, and that they take no part."""
 
+from unittest.mock import patch
+
 import pytest
 
 from homeassistant.helpers import entity_registry as er
@@ -47,15 +49,37 @@ async def test_disabled_scene_takes_no_part(hass, house, caplog, when):
     assert home.on("dim")
 
     await home.call("light", "turn_off", "light.dim")
-    await home.call("scene", "turn_on", ["scene.bright", "scene.dim"])
-    assert home.on("dim")
+    await hass.services.async_call(
+        "scene", "turn_on", {"entity_id": ["scene.bright", "scene.dim"]}, blocking=True
+    )
+    assert home.on("dim")  # at once, not when the lamps have settled
+    await home.settle()
     assert "Error" not in caplog.text
 
 
-async def test_scene_reload_keeps_disabled_scenes_out(hass, house, caplog):
-    home = await house(SCENES, disabled=("bright",))
-    hass.bus.async_fire("scene_reloaded")
+async def test_disabled_by_home_assistant_while_being_added(hass, house):
+    """Adding the integration again brings back what the user had disabled."""
+    home = await house(SCENES)
+    er.async_get(hass).async_update_entity(
+        "light.bright", disabled_by=RegistryEntryDisabler.USER
+    )
     await home.settle()
+    await home.add_again()
+    assert disabled_by(hass, "bright") is RegistryEntryDisabler.USER
+    await home.call("light", "turn_on", "light.dim", brightness=200)
+    assert home.on("dim")
+
+
+async def test_scene_reload_takes_new_levels_and_keeps_disabled_scenes_out(hass, house, caplog):
+    home = await house(SCENES, disabled=("bright",))
+    with patch(
+        "homeassistant.config.async_hass_config_yaml",
+        return_value={"scene": home.scene_config({"dim": {"lamp": 50}, "bright": {"lamp": 200}})},
+    ):
+        await hass.services.async_call("scene", "reload", blocking=True)
+    await home.settle()
+    await home.call("light", "turn_on", "light.dim")
+    assert home.level("lamp") == 50
     await home.call("light", "turn_on", "light.dim", brightness=200)
     assert home.on("dim")
     assert "Error" not in caplog.text
